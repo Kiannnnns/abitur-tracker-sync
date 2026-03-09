@@ -251,20 +251,6 @@
       background: var(--panel-2);
     }
 
-    .sync-grid {
-      display: grid;
-      grid-template-columns: 1.15fr 0.85fr;
-      gap: 16px;
-      margin-bottom: 22px;
-    }
-
-    .sync-code {
-      min-height: 180px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 13px;
-      line-height: 1.5;
-    }
-
     .note-box {
       margin-top: 16px;
       padding: 14px 16px;
@@ -398,7 +384,7 @@
 
     @media (max-width: 1180px) {
       .grid-4 { grid-template-columns: repeat(2, 1fr); }
-      .grid-main, .grid-main-2, .grid-main-3, .grid-main-4, .sync-grid { grid-template-columns: 1fr; }
+      .grid-main, .grid-main-2, .grid-main-3, .grid-main-4 { grid-template-columns: 1fr; }
       .subject-grid, .overview-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 900px) {
@@ -445,7 +431,7 @@
         </div>
         <div class="overview-card">
           <h3>Was gespeichert wird</h3>
-          <p>Deine Daten werden lokal im Browser gespeichert. Neu: Du kannst sie jetzt per Sync-Code oder JSON-Backup manuell auf andere Geräte übertragen.</p>
+          <p>Deine Daten werden lokal im Browser gespeichert. Wenn du dasselbe Gerät und denselben Browser nutzt, bleiben deine Einträge erhalten.</p>
         </div>
         <div class="overview-card">
           <h3>Für GitHub Pages</h3>
@@ -648,18 +634,37 @@
     </section>
 
     <div class="footer-box" style="margin-top:22px">
-      GitHub-Hinweis: Wenn du diese Website in ein Repository hochlädst, funktioniert sie direkt als statische Seite. Code-Änderungen müssen nach GitHub gepusht werden. Lern-Daten synchronisierst du mit dem Sync-Bereich oben.
+      GitHub-Hinweis: Wenn du diese Website in ein Repository hochlädst, funktioniert sie direkt als statische Seite. Für die Veröffentlichung brauchst du nur GitHub Pages zu aktivieren.
     </div>
 
   </div>
 
   <script>
-    const STORAGE_KEY = 'abitur-tracker-static-v2';
-    const LEGACY_STORAGE_KEYS = ['abitur-tracker-static-v1'];
+    const STORAGE_KEY = 'abitur-tracker-static-v1';
     const NEWS_ENDPOINTS = [
       'https://www.tagesschau.de/api2u/homepage/',
       'https://www.tagesschau.de/api2/homepage/'
     ];
+
+
+    const CLOUD_CONFIG = {
+      url: 'YOUR_SUPABASE_URL',
+      anonKey: 'YOUR_SUPABASE_ANON_KEY',
+      table: 'tracker_state',
+      syncQueryParam: 'sync',
+      pollMs: 8000,
+      saveDebounceMs: 450,
+    };
+
+    const cloud = {
+      ready: false,
+      syncId: '',
+      saveTimer: null,
+      lastSavedSerialized: '',
+      lastRemoteUpdatedAt: '',
+      isSaving: false,
+      isApplyingRemote: false,
+    };
 
     const defaultSubjects = [
       { id: 'bio', name: 'Biologie', examDate: '2026-04-22', type: 'Schriftlich', targetBlocks: 18, weeklyTarget: 5, minutesPerBlock: 60 },
@@ -684,10 +689,7 @@
     ];
 
     function formatDateKey(date = new Date()) {
-      const year = date.getFullYear();
-      const month = String(date.getMonth() + 1).padStart(2, '0');
-      const day = String(date.getDate()).padStart(2, '0');
-      return `${year}-${month}-${day}`;
+      return date.toISOString().slice(0, 10);
     }
     function parseDateKey(dateKey) {
       return new Date(`${dateKey}T12:00:00`);
@@ -757,29 +759,35 @@
         win: '',
       };
     }
-    function safeLoad() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) return JSON.parse(raw);
-
-        for (const legacyKey of LEGACY_STORAGE_KEYS) {
-          const legacyRaw = localStorage.getItem(legacyKey);
-          if (legacyRaw) return JSON.parse(legacyRaw);
-        }
-
-        return null;
-      } catch {
-        return null;
-      }
+    function hasCloudConfig() {
+      return /^https?:\/\//.test(CLOUD_CONFIG.url)
+        && !CLOUD_CONFIG.url.includes('YOUR_')
+        && Boolean(CLOUD_CONFIG.anonKey)
+        && !CLOUD_CONFIG.anonKey.includes('YOUR_');
     }
-    function safeSave(state) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    function normalizeSyncId(raw) {
+      return String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 80);
+    }
+    function getSyncIdFromUrl() {
+      const url = new URL(window.location.href);
+      return normalizeSyncId(url.searchParams.get(CLOUD_CONFIG.syncQueryParam) || '');
+    }
+    function createDefaultState() {
+      const today = formatDateKey();
+      return {
+        activeTab: 'abi',
+        systemTodayKey: today,
+        selectedDateKey: today,
+        subjects: structuredClone(defaultSubjects),
+        daily: { [today]: createDefaultEntry(today) },
+        chartConfig: { symbol: 'BINANCE:BTCUSDT', interval: '60', refreshKey: 0 },
+        newsItems: [],
+        newsLoading: false,
+        newsError: '',
+      };
     }
     function exportState() {
       return {
-        version: 2,
-        app: 'abitur-tracker',
-        exportedAt: new Date().toISOString(),
         activeTab: state.activeTab,
         selectedDateKey: state.selectedDateKey,
         subjects: state.subjects,
@@ -787,7 +795,7 @@
         chartConfig: state.chartConfig,
       };
     }
-    function normalizeImportedState(payload) {
+    function normalizeRemotePayload(payload) {
       const todayKey = formatDateKey();
       const safeSubjects = Array.isArray(payload?.subjects) && payload.subjects.length
         ? payload.subjects.map((subject, index) => ({
@@ -813,6 +821,7 @@
 
       return {
         activeTab: payload?.activeTab === 'trading' ? 'trading' : 'abi',
+        systemTodayKey: todayKey,
         selectedDateKey,
         subjects: safeSubjects,
         daily: safeDaily,
@@ -821,63 +830,137 @@
           interval: payload?.chartConfig?.interval || '60',
           refreshKey: Number(payload?.chartConfig?.refreshKey || 0),
         },
+        newsItems: [],
+        newsLoading: false,
+        newsError: '',
       };
     }
-    function applyImportedState(payload) {
-      const nextState = normalizeImportedState(payload);
-      state.activeTab = nextState.activeTab;
-      state.selectedDateKey = nextState.selectedDateKey;
-      state.subjects = nextState.subjects;
-      state.daily = nextState.daily;
-      state.chartConfig = nextState.chartConfig;
-      persist();
-      render();
+    function applyRemotePayload(payload) {
+      const next = normalizeRemotePayload(payload);
+      state.activeTab = next.activeTab;
+      state.systemTodayKey = next.systemTodayKey;
+      state.selectedDateKey = next.selectedDateKey;
+      state.subjects = next.subjects;
+      state.daily = next.daily;
+      state.chartConfig = next.chartConfig;
     }
-    function encodeSyncCode(payload) {
-      const json = JSON.stringify(payload);
-      const bytes = new TextEncoder().encode(json);
-      let binary = '';
-      bytes.forEach(byte => { binary += String.fromCharCode(byte); });
-      return btoa(binary);
+    function buildCloudUrl(path) {
+      return `${CLOUD_CONFIG.url.replace(/\/$/, '')}${path}`;
     }
-    function decodeSyncCode(code) {
-      const compact = code.replace(/\s+/g, '');
-      const binary = atob(compact);
-      const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
-      return JSON.parse(new TextDecoder().decode(bytes));
+    function cloudHeaders(extra = {}) {
+      return {
+        apikey: CLOUD_CONFIG.anonKey,
+        Authorization: `Bearer ${CLOUD_CONFIG.anonKey}`,
+        ...extra,
+      };
     }
-    function downloadJson(filename, payload) {
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+    async function fetchRemoteRow() {
+      if (!hasCloudConfig() || !cloud.syncId) return null;
+      const response = await fetch(
+        buildCloudUrl(`/rest/v1/${CLOUD_CONFIG.table}?id=eq.${encodeURIComponent(cloud.syncId)}&select=id,payload,updated_at`),
+        { headers: cloudHeaders() }
+      );
+      if (!response.ok) throw new Error('cloud-load-failed');
+      const rows = await response.json();
+      return Array.isArray(rows) && rows.length ? rows[0] : null;
     }
-    function readFileAsText(file) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('read-error'));
-        reader.readAsText(file);
-      });
-    }
-    function showSyncStatus(message, tone = 'info') {
-      el.syncStatus.classList.remove('hidden');
-      el.syncStatus.textContent = message;
-      if (tone === 'success') {
-        el.syncStatus.style.borderColor = 'rgba(52,211,153,0.24)';
-        el.syncStatus.style.background = 'rgba(52,211,153,0.10)';
-      } else if (tone === 'danger') {
-        el.syncStatus.style.borderColor = 'rgba(251,113,133,0.24)';
-        el.syncStatus.style.background = 'rgba(251,113,133,0.10)';
-      } else {
-        el.syncStatus.style.borderColor = 'rgba(251,191,36,0.24)';
-        el.syncStatus.style.background = 'rgba(251,191,36,0.10)';
+    async function saveRemoteNow(serialized, force = false) {
+      if (!hasCloudConfig() || !cloud.ready || !cloud.syncId || cloud.isApplyingRemote) return;
+      if (!force && serialized === cloud.lastSavedSerialized) return;
+      cloud.isSaving = true;
+      try {
+        const response = await fetch(
+          buildCloudUrl(`/rest/v1/${CLOUD_CONFIG.table}?on_conflict=id`),
+          {
+            method: 'POST',
+            headers: cloudHeaders({
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=representation',
+            }),
+            body: JSON.stringify([
+              {
+                id: cloud.syncId,
+                payload: JSON.parse(serialized),
+                updated_at: new Date().toISOString(),
+              },
+            ]),
+          }
+        );
+        if (!response.ok) throw new Error('cloud-save-failed');
+        const rows = await response.json();
+        cloud.lastSavedSerialized = serialized;
+        cloud.lastRemoteUpdatedAt = rows?.[0]?.updated_at || new Date().toISOString();
+      } catch (error) {
+        console.error('Abi Tracker cloud save failed.', error);
+      } finally {
+        cloud.isSaving = false;
       }
+    }
+    function scheduleCloudSave(force = false) {
+      if (!hasCloudConfig() || !cloud.ready || !cloud.syncId || cloud.isApplyingRemote) return;
+      const serialized = JSON.stringify(exportState());
+      if (!force && serialized === cloud.lastSavedSerialized) return;
+      window.clearTimeout(cloud.saveTimer);
+      cloud.saveTimer = window.setTimeout(() => {
+        saveRemoteNow(serialized, force);
+      }, CLOUD_CONFIG.saveDebounceMs);
+    }
+    async function pullRemoteIfChanged() {
+      if (!hasCloudConfig() || !cloud.ready || !cloud.syncId || cloud.isSaving) return;
+      try {
+        const row = await fetchRemoteRow();
+        if (!row?.payload) return;
+        const remoteUpdatedAt = row.updated_at || '';
+        const remoteSerialized = JSON.stringify(row.payload);
+        const localSerialized = JSON.stringify(exportState());
+        if (remoteSerialized === localSerialized) {
+          cloud.lastSavedSerialized = localSerialized;
+          cloud.lastRemoteUpdatedAt = remoteUpdatedAt;
+          return;
+        }
+        if (remoteUpdatedAt && remoteUpdatedAt === cloud.lastRemoteUpdatedAt) return;
+        cloud.isApplyingRemote = true;
+        applyRemotePayload(row.payload);
+        cloud.lastSavedSerialized = remoteSerialized;
+        cloud.lastRemoteUpdatedAt = remoteUpdatedAt;
+        render();
+      } catch (error) {
+        console.error('Abi Tracker cloud pull failed.', error);
+      } finally {
+        cloud.isApplyingRemote = false;
+      }
+    }
+    async function enableCloudSync() {
+      if (!hasCloudConfig()) {
+        console.warn('Abi Tracker cloud sync is not configured yet. Fill CLOUD_CONFIG.url and CLOUD_CONFIG.anonKey to enable real cross-device sync.');
+        return;
+      }
+      cloud.syncId = getSyncIdFromUrl();
+      if (!cloud.syncId) {
+        const suggested = (window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).replace(/[^a-zA-Z0-9]/g, '').slice(0, 16).toLowerCase();
+        const entered = window.prompt('Enter a sync key for this tracker. Use the same key or same URL on every device.', suggested);
+        cloud.syncId = normalizeSyncId(entered);
+        if (!cloud.syncId) return;
+        const url = new URL(window.location.href);
+        url.searchParams.set(CLOUD_CONFIG.syncQueryParam, cloud.syncId);
+        window.history.replaceState({}, '', url.toString());
+      }
+      cloud.ready = true;
+      try {
+        const row = await fetchRemoteRow();
+        if (row?.payload) {
+          applyRemotePayload(row.payload);
+          cloud.lastSavedSerialized = JSON.stringify(row.payload);
+          cloud.lastRemoteUpdatedAt = row.updated_at || '';
+        } else {
+          await saveRemoteNow(JSON.stringify(exportState()), true);
+        }
+      } catch (error) {
+        console.error('Abi Tracker cloud init failed.', error);
+      }
+      window.setInterval(() => {
+        pullRemoteIfChanged();
+      }, CLOUD_CONFIG.pollMs);
     }
     function normalizeNewsPayload(data) {
       const pools = [
@@ -918,36 +1001,13 @@
       return `https://s.tradingview.com/widgetembed/?${params.toString()}`;
     }
 
-    const state = (() => {
-      const today = formatDateKey();
-      const saved = safeLoad();
-      return {
-        activeTab: saved?.activeTab || 'abi',
-        systemTodayKey: today,
-        selectedDateKey: saved?.selectedDateKey || today,
-        subjects: saved?.subjects || structuredClone(defaultSubjects),
-        daily: saved?.daily || { [today]: createDefaultEntry(today) },
-        chartConfig: saved?.chartConfig || { symbol: 'BINANCE:BTCUSDT', interval: '60', refreshKey: 0 },
-        newsItems: [],
-        newsLoading: false,
-        newsError: '',
-      };
-    })();
+    const state = createDefaultState();
 
     const el = {
       motivationLine: document.getElementById('motivationLine'),
       abiTab: document.getElementById('abiTab'),
       tradingTab: document.getElementById('tradingTab'),
       tabButtons: [...document.querySelectorAll('.tab-btn')],
-      syncCode: document.getElementById('syncCode'),
-      generateSyncCodeBtn: document.getElementById('generateSyncCodeBtn'),
-      copySyncCodeBtn: document.getElementById('copySyncCodeBtn'),
-      applySyncCodeBtn: document.getElementById('applySyncCodeBtn'),
-      exportDataBtn: document.getElementById('exportDataBtn'),
-      importDataBtn: document.getElementById('importDataBtn'),
-      importFileInput: document.getElementById('importFileInput'),
-      resetDataBtn: document.getElementById('resetDataBtn'),
-      syncStatus: document.getElementById('syncStatus'),
       dateInput: document.getElementById('dateInput'),
       prevDayBtn: document.getElementById('prevDayBtn'),
       nextDayBtn: document.getElementById('nextDayBtn'),
@@ -995,13 +1055,7 @@
     }
 
     function persist() {
-      safeSave({
-        activeTab: state.activeTab,
-        selectedDateKey: state.selectedDateKey,
-        subjects: state.subjects,
-        daily: state.daily,
-        chartConfig: state.chartConfig,
-      });
+      scheduleCloudSave(false);
     }
 
     function renderSubjectOptions() {
@@ -1366,87 +1420,6 @@
     }
 
     function bind() {
-      el.generateSyncCodeBtn.addEventListener('click', () => {
-        const code = encodeSyncCode(exportState());
-        el.syncCode.value = code;
-        showSyncStatus('Sync-Code wurde erzeugt.', 'success');
-      });
-
-      el.copySyncCodeBtn.addEventListener('click', async () => {
-        try {
-          if (!el.syncCode.value.trim()) el.syncCode.value = encodeSyncCode(exportState());
-          await navigator.clipboard.writeText(el.syncCode.value);
-          showSyncStatus('Sync-Code wurde in die Zwischenablage kopiert.', 'success');
-        } catch (_) {
-          showSyncStatus('Kopieren hat im Browser nicht funktioniert. Du kannst den Code manuell markieren und kopieren.', 'info');
-        }
-      });
-
-      el.applySyncCodeBtn.addEventListener('click', () => {
-        const raw = el.syncCode.value.trim();
-        if (!raw) {
-          showSyncStatus('Bitte zuerst einen Sync-Code oder JSON-Inhalt einfügen.', 'info');
-          return;
-        }
-        try {
-          const payload = raw.startsWith('{') ? JSON.parse(raw) : decodeSyncCode(raw);
-          applyImportedState(payload);
-          showSyncStatus('Daten wurden auf dieses Gerät übernommen.', 'success');
-        } catch (_) {
-          showSyncStatus('Der Sync-Code oder JSON-Inhalt ist ungültig.', 'danger');
-        }
-      });
-
-      el.exportDataBtn.addEventListener('click', () => {
-        downloadJson(`abitur-tracker-backup-${formatDateKey()}.json`, exportState());
-        showSyncStatus('Backup-Datei wurde heruntergeladen.', 'success');
-      });
-
-      el.importDataBtn.addEventListener('click', () => {
-        el.importFileInput.click();
-      });
-
-      el.importFileInput.addEventListener('change', async () => {
-        const [file] = el.importFileInput.files || [];
-        if (!file) return;
-        try {
-          const text = await readFileAsText(file);
-          applyImportedState(JSON.parse(text));
-          showSyncStatus('Backup-Datei wurde importiert.', 'success');
-        } catch (_) {
-          showSyncStatus('Die ausgewählte Datei konnte nicht importiert werden.', 'danger');
-        } finally {
-          el.importFileInput.value = '';
-        }
-      });
-
-      el.resetDataBtn.addEventListener('click', () => {
-        const confirmed = window.confirm('Lokale Daten auf diesem Gerät wirklich löschen?');
-        if (!confirmed) return;
-        const todayKey = formatDateKey();
-        state.activeTab = 'abi';
-        state.selectedDateKey = todayKey;
-        state.subjects = structuredClone(defaultSubjects);
-        state.daily = { [todayKey]: createDefaultEntry(todayKey) };
-        state.chartConfig = { symbol: 'BINANCE:BTCUSDT', interval: '60', refreshKey: 0 };
-        persist();
-        render();
-        showSyncStatus('Lokale Daten wurden auf diesem Gerät zurückgesetzt.', 'success');
-      });
-
-      window.addEventListener('storage', event => {
-        if (event.key !== STORAGE_KEY && !LEGACY_STORAGE_KEYS.includes(event.key)) return;
-        const payload = safeLoad();
-        if (!payload) return;
-        const nextState = normalizeImportedState(payload);
-        state.activeTab = nextState.activeTab;
-        state.selectedDateKey = nextState.selectedDateKey;
-        state.subjects = nextState.subjects;
-        state.daily = nextState.daily;
-        state.chartConfig = nextState.chartConfig;
-        render();
-      });
-
       el.tabButtons.forEach(btn => btn.addEventListener('click', () => {
         state.activeTab = btn.dataset.tab;
         persist();
@@ -1526,9 +1499,15 @@
       }, 60000);
     }
 
-    bind();
-    render();
-    loadNews();
+    async function init() {
+      bind();
+      render();
+      await enableCloudSync();
+      render();
+      loadNews();
+    }
+
+    init();
   </script>
 </body>
 </html>
